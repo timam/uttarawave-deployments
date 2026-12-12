@@ -13,6 +13,18 @@ app:
 
   containerPort: 8080
 
+  # Customer router access (docs/customer-router-access-deploy.md in the backend repo).
+  # Not secrets; the NAT rules accept only src_address. Remove to turn the feature off.
+  env:
+    - name: CUSTOMER_ROUTER_ACCESS_PROXY_BASE
+      value: https://routers.uttarawave.com
+    - name: CUSTOMER_ROUTER_ACCESS_SRC_ADDRESS
+      value: "173.212.254.143"
+    - name: CUSTOMER_ROUTER_ACCESS_DST_ADDRESS
+      value: "180.149.232.205"
+    - name: CUSTOMER_ROUTER_ACCESS_PUBLIC_HOST
+      value: "180.149.232.205"
+
   service:
     type: ClusterIP
     port: 8080
