@@ -45,5 +45,7 @@ app:
     enabled: true
     className: traefik
     host: be.uttarawave.com
+    extraHosts:
+      - routers.uttarawave.com
     path: /
     tls: true
