@@ -2,6 +2,10 @@ app:
   name: prod-uttarawave-backend
   namespace: uttarawave
   replicaCount: 1
+  # Customer router access keeps sessions in memory: two pods at once could hand the same
+  # NAT port to two customers, so the old pod stops before the new one starts.
+  strategy:
+    type: Recreate
 
   image:
     repository: ghcr.io/timam/uttarawave-backend
@@ -45,5 +49,7 @@ app:
     enabled: true
     className: traefik
     host: be.uttarawave.com
+    extraHosts:
+      - routers.uttarawave.com
     path: /
     tls: true
