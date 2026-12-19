@@ -1,0 +1,183 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Values.router.name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: {{ .Values.router.name }}
+spec:
+  schedule: {{ .Values.router.schedule | quote }}
+  timeZone: {{ .Values.timeZone | quote }}
+  concurrencyPolicy: {{ .Values.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.router.activeDeadlineSeconds }}
+      ttlSecondsAfterFinished: {{ .Values.ttlSecondsAfterFinished }}
+      template:
+        metadata:
+          labels:
+            app: {{ .Values.router.name }}
+        spec:
+          restartPolicy: {{ .Values.restartPolicy }}
+          volumes:
+            - name: server-yaml
+              secret:
+                secretName: {{ .Values.config.existingSecret }}
+            - name: shared
+              emptyDir: {}
+          initContainers:
+            - name: dump
+              image: "{{ .Values.images.python.repository }}:{{ .Values.images.python.tag }}"
+              imagePullPolicy: {{ .Values.images.python.pullPolicy }}
+              env:
+                - name: TZ
+                  value: {{ .Values.timeZone }}
+              command: ["python", "-c"]
+              args:
+                - |
+                  """Save a router .backup and .rsc export on the router, download both over its API, then delete them there."""
+                  import re
+                  import socket
+                  import sys
+                  import time
+
+                  CHUNK = 32768  # RouterOS maximum for /file/read
+
+
+                  def router_config(path):
+                      block = re.search(r"^router:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n|#.*\n)*)", open(path).read() + "\n", re.M)
+                      cfg = {}
+                      for key, value in re.findall(r"^[ \t]+(host|port|user|password):[ \t]*(.*?)[ \t]*$", block[1] if block else "", re.M):
+                          quoted = re.match(r"""(["'])(.*)\1""", value)
+                          cfg[key] = quoted[2] if quoted else re.sub(r"\s+#.*", "", value)
+                      for key in ("host", "user", "password"):
+                          if not cfg.get(key):
+                              sys.exit(f"missing router.{key} in {path}")
+                      return cfg
+
+
+                  class Router:
+                      def __init__(self, cfg):
+                          self.sock = socket.create_connection((cfg["host"], int(cfg.get("port") or 8728)), timeout=300)
+                          self.stream = self.sock.makefile("rb")
+                          self.run("/login", "=name=" + cfg["user"], "=password=" + cfg["password"])
+
+                      def read_word(self):
+                          first = self.read_exact(1)[0]
+                          for extra, limit, mask in ((0, 0x80, 0x7F), (1, 0xC0, 0x3F), (2, 0xE0, 0x1F), (3, 0xF0, 0x0F), (4, 0xF8, 0)):
+                              if first < limit:
+                                  return self.read_exact(int.from_bytes(bytes([first & mask]) + self.read_exact(extra), "big"))
+                          raise RuntimeError("bad API word length")
+
+                      def read_exact(self, size):
+                          data = self.stream.read(size)
+                          if len(data) != size:
+                              raise RuntimeError("router closed the connection")
+                          return data
+
+                      def run(self, *words):
+                          out = b""
+                          for word in words:
+                              raw = word.encode()
+                              n = len(raw)
+                              out += (bytes([n]) if n < 0x80 else (n | 0x8000).to_bytes(2, "big")) + raw
+                          self.sock.sendall(out + b"\0")
+                          rows, error = [], None
+                          while True:
+                              sentence = list(iter(self.read_word, b""))
+                              if not sentence:
+                                  continue
+                              attrs = dict(w[1:].partition(b"=")[::2] for w in sentence[1:] if w.startswith(b"="))
+                              if sentence[0] == b"!fatal":
+                                  raise RuntimeError(f"{words[0]}: {sentence[1:]}")
+                              if sentence[0] == b"!trap":
+                                  error = error or attrs.get(b"message", b"unknown error").decode()
+                              elif sentence[0] == b"!done":
+                                  if error:
+                                      raise RuntimeError(f"{words[0]}: {error}")
+                                  return rows + ([attrs] if attrs else [])
+                              elif sentence[0] == b"!re":
+                                  rows.append(attrs)
+
+                      def find(self, name):
+                          return self.run("/file/print", "=.proplist=.id,size", "?name=" + name)
+
+                      def remove(self, name):
+                          for row in self.find(name):
+                              self.run("/file/remove", "=.id=" + row[b".id"].decode())
+
+                      def download(self, name):
+                          size = -1
+                          for _ in range(30):  # the file can appear, and grow, after the command returns
+                              rows = self.find(name)
+                              now = int(rows[0].get(b"size", 0)) if rows else 0
+                              if now and now == size:
+                                  break
+                              size = now
+                              time.sleep(1)
+                          else:
+                              raise RuntimeError(f"{name} was not written on the router")
+                          data = b""
+                          while len(data) < size:
+                              rows = self.run("/file/read", "=file=" + name, f"=offset={len(data)}", f"=chunk-size={CHUNK}")
+                              chunk = rows[0].get(b"data", b"") if rows else b""
+                              if not chunk:
+                                  break
+                              data += chunk
+                          if len(data) != size:
+                              raise RuntimeError(f"{name}: got {len(data)} of {size} bytes")
+                          return data
+
+
+                  def main(config, out_dir, stamp):
+                      router = Router(router_config(config))
+                      for ext, command in (
+                          ("backup", ("/system/backup/save", "=name=uttarawave-nightly", "=dont-encrypt=yes")),
+                          ("rsc", ("/export", "=file=uttarawave-nightly", "=show-sensitive=")),
+                      ):
+                          name = "uttarawave-nightly." + ext
+                          router.remove(name)  # left by a run that was killed
+                          try:
+                              router.run(*command)
+                              data = router.download(name)
+                          finally:
+                              router.remove(name)
+                          with open(f"{out_dir}/router-{stamp}.{ext}", "wb") as f:
+                              f.write(data)
+                          print(f"{name}: {len(data)} bytes")
+
+
+                  if __name__ == "__main__":
+                      main("/config/server.yaml", "/shared", time.strftime("%d-%m-%Y-%H-%M-%S"))
+              volumeMounts:
+                - name: server-yaml
+                  mountPath: /config/server.yaml
+                  subPath: {{ .Values.config.key }}
+                  readOnly: true
+                - name: shared
+                  mountPath: /shared
+              resources:
+                {{- toYaml .Values.resources.dump | nindent 16 }}
+          containers:
+            - name: upload
+              image: "{{ .Values.images.aws.repository }}:{{ .Values.images.aws.tag }}"
+              imagePullPolicy: {{ .Values.images.aws.pullPolicy }}
+              args:
+                - s3
+                - cp
+                - /shared
+                - s3://{{ .Values.s3.bucket }}/{{ .Values.router.s3Prefix }}
+                - --recursive
+                - --region
+                - {{ .Values.s3.region }}
+              envFrom:
+                - secretRef:
+                    name: {{ .Values.awsSecret.existingSecret }}
+              volumeMounts:
+                - name: shared
+                  mountPath: /shared
+              resources:
+                {{- toYaml .Values.resources.upload | nindent 16 }}

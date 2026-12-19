@@ -16,6 +16,10 @@ images:
     repository: public.ecr.aws/docker/library/postgres
     tag: "18-alpine"
     pullPolicy: IfNotPresent
+  python:
+    repository: public.ecr.aws/docker/library/python
+    tag: "3.13-alpine"
+    pullPolicy: IfNotPresent
   aws:
     repository: public.ecr.aws/aws-cli/aws-cli
     tag: "2.15.57"
@@ -32,6 +36,12 @@ s3:
   bucket: uttarawave.com
   prefix: backups/db
   region: us-west-2
+
+router:
+  name: prod-uttarawave-router-backup
+  schedule: "*/5 * * * *"
+  activeDeadlineSeconds: 900
+  s3Prefix: backups/router
 
 resources:
   dump:
