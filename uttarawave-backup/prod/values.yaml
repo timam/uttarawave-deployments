@@ -39,7 +39,6 @@ s3:
 
 router:
   name: prod-uttarawave-router-backup
-  schedule: "*/5 * * * *"
   activeDeadlineSeconds: 900
   s3Prefix: backups/router
 

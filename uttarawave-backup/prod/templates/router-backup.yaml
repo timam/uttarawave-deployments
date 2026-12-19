@@ -6,7 +6,7 @@ metadata:
   labels:
     app: {{ .Values.router.name }}
 spec:
-  schedule: {{ .Values.router.schedule | quote }}
+  schedule: {{ .Values.schedule | quote }}
   timeZone: {{ .Values.timeZone | quote }}
   concurrencyPolicy: {{ .Values.concurrencyPolicy }}
   successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
